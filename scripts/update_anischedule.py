@@ -1,8 +1,8 @@
 import json
 import time
 import urllib.request
-from datetime import datetime, timezone
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -14,6 +14,11 @@ MANIFEST_URL = (
 )
 
 MAX_STALE_DAYS = 5
+
+# Allow rolling back up to 3 episodes when AniSchedule retracts
+# delayed/withdrawn episodes, while still protecting finished shows
+# from large rebroadcast resets (e.g., 24 -> 1).
+MAX_ROLLBACK = 3
 
 FEEDS = {
     "sub": {
@@ -65,7 +70,39 @@ def fetch_json(url: str):
 
     raise RuntimeError(f"Failed to fetch {url}")
 
-def check_anischedule_freshness():
+
+def parse_utc_timestamp(value):
+    if value is None or isinstance(value, bool):
+        return None
+
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts <= 0:
+            return None
+        # Convert Unix milliseconds to seconds if needed.
+        if ts > 1e11:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    return None
+
+
+def check_anischedule_freshness(now: datetime):
     print("Checking AniSchedule feed freshness...")
 
     manifest = fetch_json(MANIFEST_URL)
@@ -76,25 +113,21 @@ def check_anischedule_freshness():
         "HENTAI": manifest.get("hentai", {}).get("episodes"),
     }
 
-    now = datetime.now(timezone.utc)
-
     for name, timestamp in feeds.items():
         if not timestamp:
             raise RuntimeError(
                 f"AniSchedule {name} feed has no last-updated timestamp."
             )
 
-        updated_at = datetime.fromisoformat(
-            timestamp.replace("Z", "+00:00")
-        )
+        updated_at = parse_utc_timestamp(timestamp)
+        if updated_at is None:
+            raise RuntimeError(
+                f"AniSchedule {name} feed has invalid timestamp: {timestamp!r}"
+            )
 
-        age = now - updated_at
-        age_days = age.total_seconds() / 86400
+        age_days = (now - updated_at).total_seconds() / 86400
 
-        print(
-            f"{name} feed last updated "
-            f"{age_days:.2f} days ago."
-        )
+        print(f"{name} feed last updated {age_days:.2f} days ago.")
 
         if age_days > MAX_STALE_DAYS:
             raise RuntimeError(
@@ -113,25 +146,65 @@ def positive_int(value):
     if isinstance(value, int):
         return value if value > 0 else None
 
-    if isinstance(value, str) and value.isdigit():
-        number = int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
         return number if number > 0 else None
 
     return None
 
 
 def episode_number(value):
-    if isinstance(value, bool):
+    if isinstance(value, bool) or value is None:
         return None
 
     if isinstance(value, int):
         return value if value >= 0 else None
 
-    if isinstance(value, float) and value.is_integer():
-        number = int(value)
-        return number if number >= 0 else None
+    if isinstance(value, float):
+        if value.is_integer() and value >= 0:
+            return int(value)
+        return None
+
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.isdigit():
+            return int(raw)
+        try:
+            num = float(raw)
+        except ValueError:
+            return None
+        if num.is_integer() and num >= 0:
+            return int(num)
 
     return None
+
+
+def is_episode_released(entry: dict, now: datetime) -> bool:
+    episode_obj = entry.get("episode") or {}
+
+    for container in (entry, episode_obj):
+        if container.get("delayed") is True:
+            return False
+        if container.get("retracted") is True:
+            return False
+        if container.get("unaired") is True:
+            return False
+
+        delayed_until = parse_utc_timestamp(container.get("delayedUntil"))
+        if delayed_until is not None and delayed_until > now:
+            return False
+
+    aired_at = (
+        parse_utc_timestamp(episode_obj.get("airedAt"))
+        or parse_utc_timestamp(entry.get("airedAt"))
+        or parse_utc_timestamp(entry.get("episodeDate"))
+    )
+    if aired_at is not None and aired_at > now:
+        return False
+
+    return True
 
 
 def build_mal_index(records):
@@ -176,32 +249,35 @@ def resolve_anime(entry, records, mal_index):
     return None
 
 
-
-def merge_progress(old_value, episodes):
+def merge_progress(old_value: int, episodes: set[int]) -> int:
     if not episodes:
         return old_value
 
     latest = max(episodes)
 
+    if latest >= old_value:
+        return latest
+
     # Special correction for Episode 0.
-    #
-    # If AniSchedule explicitly contains the complete sequence
-    # 0, 1, 2, ... latest, and the old AniKage count is exactly
-    # one higher, AniKage probably counted Episode 0 as an
-    # additional episode.
-    #
-    # Our value represents latest numbered episode, so 0..12 = 12.
+    # If AniSchedule contains 0..latest and old_value is latest + 1,
+    # the earlier snapshot likely counted Episode 0 as an extra episode.
     if 0 in episodes and old_value == latest + 1:
         complete_sequence = set(range(0, latest + 1))
-
         if complete_sequence.issubset(episodes):
             return latest
 
-    return max(old_value, latest)
+    # Roll back small drops when AniSchedule retracts delayed/withdrawn
+    # episodes from the live feed, while ignoring Episode-0-only entries
+    # and large finished-show rebroadcast drops (e.g., 12 -> 1).
+    if latest > 0 and (old_value - latest) <= MAX_ROLLBACK:
+        return latest
+
+    return old_value
 
 
 def main():
-    check_anischedule_freshness()
+    now = datetime.now(timezone.utc)
+    check_anischedule_freshness(now)
 
     if not PROGRESS_PATH.exists():
         raise RuntimeError(
@@ -209,10 +285,7 @@ def main():
             "Run the AniKage snapshot importer first."
         )
 
-    records = json.loads(
-        PROGRESS_PATH.read_text(encoding="utf-8")
-    )
-
+    records = json.loads(PROGRESS_PATH.read_text(encoding="utf-8"))
     mal_index = build_mal_index(records)
 
     feed_episodes = {
@@ -223,6 +296,7 @@ def main():
     feed_metadata = {}
 
     skipped = 0
+    skipped_unreleased = 0
 
     for feed_name, config in FEEDS.items():
         url = config["url"]
@@ -232,20 +306,17 @@ def main():
 
         feed = fetch_json(url)
 
-        print(
-            f"{feed_name.upper()} feed contains "
-            f"{len(feed)} episode entries."
-        )
+        print(f"{feed_name.upper()} feed contains {len(feed)} episode entries.")
 
         for entry in feed:
-            key = resolve_anime(
-                entry,
-                records,
-                mal_index,
-            )
+            key = resolve_anime(entry, records, mal_index)
 
             if key is None:
                 skipped += 1
+                continue
+
+            if not is_episode_released(entry, now):
+                skipped_unreleased += 1
                 continue
 
             episode = episode_number(
@@ -257,28 +328,34 @@ def main():
 
             feed_episodes[target][key].add(episode)
 
-            if key not in feed_metadata:
-                feed_metadata[key] = {
-                    "mal_id": positive_int(entry.get("idMal")),
-                    "format": entry.get("format"),
-                }
+            meta = feed_metadata.setdefault(
+                key,
+                {"mal_id": None, "format": None},
+            )
+            if meta["mal_id"] is None:
+                meta["mal_id"] = positive_int(entry.get("idMal"))
+            if not meta["format"]:
+                meta["format"] = entry.get("format")
 
     changed = 0
     new_records = 0
-    sub_changes = 0
-    dub_changes = 0
+    sub_increases = 0
+    sub_rollbacks = 0
+    dub_increases = 0
+    dub_rollbacks = 0
 
-    all_keys = (
-        set(feed_episodes["sub"])
-        | set(feed_episodes["dub"])
-    )
+    all_keys = set(feed_episodes["sub"]) | set(feed_episodes["dub"])
 
     for key in all_keys:
         metadata = feed_metadata.get(key, {})
 
         if key not in records:
+            meta_mal_id = metadata.get("mal_id")
+            if meta_mal_id is not None and meta_mal_id in mal_index:
+                meta_mal_id = None
+
             records[key] = {
-                "mal_id": metadata.get("mal_id"),
+                "mal_id": meta_mal_id,
                 "format": metadata.get("format"),
                 "sub": 0,
                 "dub": 0,
@@ -286,25 +363,24 @@ def main():
 
             new_records += 1
 
-            mal_id = metadata.get("mal_id")
-            if mal_id is not None:
-                mal_index[mal_id] = key
+            if meta_mal_id is not None:
+                mal_index[meta_mal_id] = key
 
         record = records[key]
 
-        # Fill missing metadata, but do not overwrite existing mappings.
+        # Fill missing metadata without creating MAL ID collisions.
         if record.get("mal_id") is None:
-            record["mal_id"] = metadata.get("mal_id")
+            meta_mal_id = metadata.get("mal_id")
+            if meta_mal_id is not None and meta_mal_id not in mal_index:
+                record["mal_id"] = meta_mal_id
+                mal_index[meta_mal_id] = key
 
-        if not record.get("format"):
+        if not record.get("format") and metadata.get("format"):
             record["format"] = metadata.get("format")
 
         old_sub = int(record.get("sub") or 0)
         old_dub = int(record.get("dub") or 0)
 
-        # Critical safety rule:
-        # AniSchedule can increase progress.
-        # It can only decrease by 1 in the proven Episode 0 case.
         new_sub = merge_progress(
             old_sub,
             feed_episodes["sub"].get(key, set()),
@@ -319,23 +395,29 @@ def main():
 
         if new_sub != old_sub:
             record["sub"] = new_sub
-            sub_changes += 1
             record_changed = True
-
-            print(
-                f"AniList {key}: "
-                f"SUB {old_sub} -> {new_sub}"
-            )
+            if new_sub > old_sub:
+                sub_increases += 1
+                print(f"AniList {key}: SUB {old_sub} -> {new_sub}")
+            else:
+                sub_rollbacks += 1
+                print(
+                    f"AniList {key}: SUB {old_sub} -> {new_sub} "
+                    "(retracted/corrected)"
+                )
 
         if new_dub != old_dub:
             record["dub"] = new_dub
-            dub_changes += 1
             record_changed = True
-
-            print(
-                f"AniList {key}: "
-                f"DUB {old_dub} -> {new_dub}"
-            )
+            if new_dub > old_dub:
+                dub_increases += 1
+                print(f"AniList {key}: DUB {old_dub} -> {new_dub}")
+            else:
+                dub_rollbacks += 1
+                print(
+                    f"AniList {key}: DUB {old_dub} -> {new_dub} "
+                    "(retracted/corrected)"
+                )
 
         if record_changed:
             changed += 1
@@ -344,14 +426,12 @@ def main():
         print()
         print("No SUB/DUB progress changes.")
         print(f"Skipped unresolved/conflicting entries: {skipped}")
+        print(f"Skipped future/delayed entries: {skipped_unreleased}")
         return
 
     ordered = {
         key: records[key]
-        for key in sorted(
-            records,
-            key=lambda value: int(value),
-        )
+        for key in sorted(records, key=lambda value: int(value))
     }
 
     PROGRESS_PATH.write_text(
@@ -367,10 +447,11 @@ def main():
     print("AniSchedule update complete.")
     print(f"Anime changed: {changed}")
     print(f"New anime added: {new_records}")
-    print(f"SUB increases: {sub_changes}")
-    print(f"DUB increases: {dub_changes}")
+    print(f"SUB increases: {sub_increases} | rollbacks: {sub_rollbacks}")
+    print(f"DUB increases: {dub_increases} | rollbacks: {dub_rollbacks}")
     print(f"Total records: {len(ordered)}")
     print(f"Skipped unresolved/conflicting entries: {skipped}")
+    print(f"Skipped future/delayed entries: {skipped_unreleased}")
 
 
 if __name__ == "__main__":
