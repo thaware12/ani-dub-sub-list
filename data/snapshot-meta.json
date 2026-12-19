@@ -1,9 +1,9 @@
 {
   "source": "AniKage",
   "source_url": "https://anikage.cc/api/media/anime/browse",
-  "generated_at": "2026-10-29T07:51:48.536368+00:00",
-  "reported_total": 22199,
-  "stored_records": 22199,
+  "generated_at": "2026-12-19T19:45:40.422721+00:00",
+  "reported_total": 22222,
+  "stored_records": 22222,
   "fields": {
     "key": "AniList ID",
     "mal_id": "MyAnimeList ID",
