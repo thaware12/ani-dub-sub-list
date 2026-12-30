@@ -13,34 +13,42 @@ MANIFEST_URL = (
     "RockinChaos/AniSchedule/master/raw/last-updated.json"
 )
 
-MAX_STALE_DAYS = 5
-
 # Allow rolling back up to 3 episodes when AniSchedule retracts
 # delayed/withdrawn episodes, while still protecting finished shows
 # from large rebroadcast resets (e.g., 24 -> 1).
 MAX_ROLLBACK = 3
 
+# Priority order: 1. DUB, 2. SUB, 3. HENTAI
 FEEDS = {
-    "sub": {
-        "url": (
-            "https://raw.githubusercontent.com/"
-            "RockinChaos/AniSchedule/master/raw/sub-episode-feed.json"
-        ),
-        "target": "sub",
-    },
     "dub": {
+        "manifest_key": "dubbed",
         "url": (
             "https://raw.githubusercontent.com/"
             "RockinChaos/AniSchedule/master/raw/dub-episode-feed.json"
         ),
         "target": "dub",
+        "max_stale_days": 7,
+        "core": True,
+    },
+    "sub": {
+        "manifest_key": "subbed",
+        "url": (
+            "https://raw.githubusercontent.com/"
+            "RockinChaos/AniSchedule/master/raw/sub-episode-feed.json"
+        ),
+        "target": "sub",
+        "max_stale_days": 7,
+        "core": True,
     },
     "hentai": {
+        "manifest_key": "hentai",
         "url": (
             "https://raw.githubusercontent.com/"
             "RockinChaos/AniSchedule/master/raw/hentai-episode-feed.json"
         ),
         "target": "sub",
+        "max_stale_days": 30,
+        "core": False,
     },
 }
 
@@ -102,41 +110,60 @@ def parse_utc_timestamp(value):
     return None
 
 
-def check_anischedule_freshness(now: datetime):
-    print("Checking AniSchedule feed freshness...")
+def check_anischedule_freshness(now: datetime) -> list[str]:
+    print("Checking AniSchedule feed freshness (priority: DUB -> SUB -> HENTAI)...")
 
     manifest = fetch_json(MANIFEST_URL)
+    active_feeds = []
 
-    feeds = {
-        "SUB": manifest.get("subbed", {}).get("episodes"),
-        "DUB": manifest.get("dubbed", {}).get("episodes"),
-        "HENTAI": manifest.get("hentai", {}).get("episodes"),
-    }
+    for feed_name, config in FEEDS.items():
+        label = feed_name.upper()
+        manifest_key = config["manifest_key"]
+        max_days = config["max_stale_days"]
+        timestamp = (manifest.get(manifest_key) or {}).get("episodes")
 
-    for name, timestamp in feeds.items():
         if not timestamp:
-            raise RuntimeError(
-                f"AniSchedule {name} feed has no last-updated timestamp."
+            print(
+                f"::warning::AniSchedule {label} feed has no last-updated "
+                "timestamp. Skipping this feed."
             )
+            continue
 
         updated_at = parse_utc_timestamp(timestamp)
         if updated_at is None:
-            raise RuntimeError(
-                f"AniSchedule {name} feed has invalid timestamp: {timestamp!r}"
+            print(
+                f"::warning::AniSchedule {label} feed has invalid timestamp "
+                f"{timestamp!r}. Skipping this feed."
             )
+            continue
 
         age_days = (now - updated_at).total_seconds() / 86400
+        print(
+            f"{label} feed last updated {age_days:.2f} days ago "
+            f"(limit: {max_days} days)."
+        )
 
-        print(f"{name} feed last updated {age_days:.2f} days ago.")
-
-        if age_days > MAX_STALE_DAYS:
-            raise RuntimeError(
-                f"AniSchedule {name} feed is stale: "
-                f"{age_days:.2f} days old "
-                f"(limit: {MAX_STALE_DAYS} days)."
+        if age_days > max_days:
+            print(
+                f"::warning::AniSchedule {label} feed is stale "
+                f"({age_days:.2f} days old, limit: {max_days} days). "
+                "Skipping this feed."
             )
+            continue
 
-    print("AniSchedule feeds are fresh.")
+        active_feeds.append(feed_name)
+
+    active_core = [name for name in active_feeds if FEEDS[name]["core"]]
+    if not active_core:
+        raise RuntimeError(
+            "Both core AniSchedule feeds (DUB and SUB) are stale or unavailable."
+        )
+
+    print(
+        "Active feeds to process: "
+        + ", ".join(name.upper() for name in active_feeds)
+    )
+    return active_feeds
 
 
 def positive_int(value):
@@ -277,7 +304,7 @@ def merge_progress(old_value: int, episodes: set[int]) -> int:
 
 def main():
     now = datetime.now(timezone.utc)
-    check_anischedule_freshness(now)
+    active_feeds = check_anischedule_freshness(now)
 
     if not PROGRESS_PATH.exists():
         raise RuntimeError(
@@ -289,22 +316,38 @@ def main():
     mal_index = build_mal_index(records)
 
     feed_episodes = {
-        "sub": defaultdict(set),
         "dub": defaultdict(set),
+        "sub": defaultdict(set),
     }
 
     feed_metadata = {}
 
     skipped = 0
     skipped_unreleased = 0
+    core_fetched = 0
 
-    for feed_name, config in FEEDS.items():
+    for feed_name in active_feeds:
+        config = FEEDS[feed_name]
         url = config["url"]
         target = config["target"]
 
         print(f"Fetching AniSchedule {feed_name.upper()} feed...")
 
-        feed = fetch_json(url)
+        try:
+            feed = fetch_json(url)
+            if not isinstance(feed, list):
+                raise ValueError(
+                    f"Expected list payload, got {type(feed).__name__}"
+                )
+        except Exception as exc:
+            print(
+                f"::warning::Failed to fetch AniSchedule {feed_name.upper()} "
+                f"feed: {exc}. Skipping."
+            )
+            continue
+
+        if config["core"]:
+            core_fetched += 1
 
         print(f"{feed_name.upper()} feed contains {len(feed)} episode entries.")
 
@@ -337,14 +380,19 @@ def main():
             if not meta["format"]:
                 meta["format"] = entry.get("format")
 
+    if core_fetched == 0:
+        raise RuntimeError(
+            "Failed to fetch both core AniSchedule feeds (DUB and SUB)."
+        )
+
     changed = 0
     new_records = 0
-    sub_increases = 0
-    sub_rollbacks = 0
     dub_increases = 0
     dub_rollbacks = 0
+    sub_increases = 0
+    sub_rollbacks = 0
 
-    all_keys = set(feed_episodes["sub"]) | set(feed_episodes["dub"])
+    all_keys = set(feed_episodes["dub"]) | set(feed_episodes["sub"])
 
     for key in all_keys:
         metadata = feed_metadata.get(key, {})
@@ -378,33 +426,20 @@ def main():
         if not record.get("format") and metadata.get("format"):
             record["format"] = metadata.get("format")
 
-        old_sub = int(record.get("sub") or 0)
         old_dub = int(record.get("dub") or 0)
-
-        new_sub = merge_progress(
-            old_sub,
-            feed_episodes["sub"].get(key, set()),
-        )
+        old_sub = int(record.get("sub") or 0)
 
         new_dub = merge_progress(
             old_dub,
             feed_episodes["dub"].get(key, set()),
         )
 
-        record_changed = False
+        new_sub = merge_progress(
+            old_sub,
+            feed_episodes["sub"].get(key, set()),
+        )
 
-        if new_sub != old_sub:
-            record["sub"] = new_sub
-            record_changed = True
-            if new_sub > old_sub:
-                sub_increases += 1
-                print(f"AniList {key}: SUB {old_sub} -> {new_sub}")
-            else:
-                sub_rollbacks += 1
-                print(
-                    f"AniList {key}: SUB {old_sub} -> {new_sub} "
-                    "(retracted/corrected)"
-                )
+        record_changed = False
 
         if new_dub != old_dub:
             record["dub"] = new_dub
@@ -419,12 +454,25 @@ def main():
                     "(retracted/corrected)"
                 )
 
+        if new_sub != old_sub:
+            record["sub"] = new_sub
+            record_changed = True
+            if new_sub > old_sub:
+                sub_increases += 1
+                print(f"AniList {key}: SUB {old_sub} -> {new_sub}")
+            else:
+                sub_rollbacks += 1
+                print(
+                    f"AniList {key}: SUB {old_sub} -> {new_sub} "
+                    "(retracted/corrected)"
+                )
+
         if record_changed:
             changed += 1
 
     if changed == 0 and new_records == 0:
         print()
-        print("No SUB/DUB progress changes.")
+        print("No DUB/SUB progress changes.")
         print(f"Skipped unresolved/conflicting entries: {skipped}")
         print(f"Skipped future/delayed entries: {skipped_unreleased}")
         return
@@ -447,8 +495,8 @@ def main():
     print("AniSchedule update complete.")
     print(f"Anime changed: {changed}")
     print(f"New anime added: {new_records}")
-    print(f"SUB increases: {sub_increases} | rollbacks: {sub_rollbacks}")
     print(f"DUB increases: {dub_increases} | rollbacks: {dub_rollbacks}")
+    print(f"SUB increases: {sub_increases} | rollbacks: {sub_rollbacks}")
     print(f"Total records: {len(ordered)}")
     print(f"Skipped unresolved/conflicting entries: {skipped}")
     print(f"Skipped future/delayed entries: {skipped_unreleased}")
